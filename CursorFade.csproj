@@ -12,7 +12,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
-    <Version>1.1.0</Version>
+    <Version>1.1.1</Version>
     <!-- 交付目录固定为主桌面：每次发布直接产出可交付程序到桌面 -->
     <PublishDir>C:\Users\hasee\Desktop\CursorFade\</PublishDir>
     <!-- 交付成品：自包含（目标机器无需安装 .NET 运行时即可运行） -->

@@ -87,7 +87,7 @@ Copyright (c) 2026 **BJH** · Licensed under GPL-3.0（见 [LICENSE](LICENSE)）
 4. 启动后约 1 秒的缓存预热期内，首次打字不淡化（防止生成卡顿，设计如此）
 5. 多显示器按"窗口所在屏幕"判定全屏排除；识别到的输入法窗口类名会自动学习（见日志可手动清理 `%APPDATA%\CursorFade\config.json` 中 `LearnedClasses`）
 6. **页面内 DOM 绘制、无独立窗口的悬停提示**（部分 Chromium/Electron 应用）无法探测；原生窗口 tooltip、Qt/Delphi 类 tooltip、Win11 托盘提示可正常识别
-7. 自动更新需要能访问 `api.github.com` 与 `github.com`；网络受限时请使用手动更新
+7. 自动更新优先通过 `github.com` 网页跳转识别版本（不占 API 配额），`api.github.com` 仅作兜底；网络受限时请使用手动更新
 
 ## 从源码构建
 
