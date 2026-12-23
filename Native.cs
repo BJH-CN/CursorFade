@@ -7,6 +7,7 @@ internal static class Native
 {
     public const uint OCR_IBEAM = 32513;
     public const uint OCR_NORMAL = 32512;
+    public const uint OCR_NO = 32648;
     public const uint OCR_HAND = 32649;
     public const int GWL_STYLE = -16;
     public const int GWL_EXSTYLE = -20;
@@ -114,6 +115,17 @@ internal static class Native
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr LoadCursorFromFile(string lpFileName);
 
+    public const uint IMAGE_CURSOR = 2;
+    public const uint LR_LOADFROMFILE = 0x00000010;
+
+    /// <summary>
+    /// 按指定像素尺寸从光标文件加载（.ani/.cur 均可用，自动选最接近的档位并缩放）。
+    /// LoadCursorFromFile 只按 DPI 选档、忽略"设置→鼠标指针大小"里的自定义尺寸，
+    /// 会导致大号光标被换成小档位。
+    /// </summary>
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr LoadImage(IntPtr hinst, string name, uint type, int cx, int cy, uint fuLoad);
+
     [DllImport("user32.dll")]
     public static extern bool SetSystemCursor(IntPtr hcur, uint id);
 
@@ -140,4 +152,32 @@ internal static class Native
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr GetModuleHandle(string? lpModuleName);
+
+    public const uint WM_QUIT = 0x0012;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct MSG
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public POINT pt;
+    }
+
+    [DllImport("user32.dll")]
+    public static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
+
+    [DllImport("user32.dll")]
+    public static extern bool TranslateMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll")]
+    public static extern IntPtr DispatchMessage(ref MSG lpMsg);
+
+    [DllImport("user32.dll")]
+    public static extern bool PostThreadMessage(uint idThread, uint msg, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("kernel32.dll")]
+    public static extern uint GetCurrentThreadId();
 }

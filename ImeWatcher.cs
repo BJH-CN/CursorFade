@@ -10,8 +10,16 @@ internal static class ImeWatcher
     private static long _lastKeyTick;
     private static Native.LowLevelKeyboardProc? _proc;
     private static IntPtr _hook;
+    private static Thread? _hookThread;
+    private static uint _hookThreadId;
+    private static readonly ManualResetEventSlim HookReady = new(false);
     private static readonly Dictionary<uint, string> ProcessNames = new();
     private static readonly object CacheLock = new();
+
+    // UI 线程单线程使用，复用缓冲避免 80ms 轮询时持续产生临时分配
+    private static readonly StringBuilder ClassBuf = new(256);
+    private static readonly StringBuilder TitleBuf = new(256);
+    private static IntPtr _ibeamCursor;
 
     private static readonly HashSet<string> ImeProcesses = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -50,6 +58,16 @@ internal static class ImeWatcher
 
     public static void Install()
     {
+        if (_hookThread != null) return;
+        // 独立线程安装并泵消息：低级键盘钩子回调由系统投递到安装线程，
+        // 放到 UI 线程会让托盘菜单/绘制/GC 直接拖慢全系统键盘分发
+        _hookThread = new Thread(HookThreadProc) { IsBackground = true, Name = "cursorfade-keyhook" };
+        _hookThread.Start();
+        HookReady.Wait(1000);
+    }
+
+    private static void HookThreadProc()
+    {
         try
         {
             _proc = HookCallback;
@@ -61,6 +79,17 @@ internal static class ImeWatcher
         {
             Log.Write($"键盘钩子异常: {ex.Message}");
         }
+        finally
+        {
+            _hookThreadId = Native.GetCurrentThreadId();
+            HookReady.Set();
+        }
+
+        while (Native.GetMessage(out var msg, IntPtr.Zero, 0, 0) > 0)
+        {
+            Native.TranslateMessage(ref msg);
+            Native.DispatchMessage(ref msg);
+        }
     }
 
     public static void Uninstall()
@@ -69,6 +98,7 @@ internal static class ImeWatcher
         {
             if (_hook != IntPtr.Zero) Native.UnhookWindowsHookEx(_hook);
             _hook = IntPtr.Zero;
+            if (_hookThreadId != 0) Native.PostThreadMessage(_hookThreadId, Native.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
         }
         catch
         {
@@ -142,8 +172,9 @@ internal static class ImeWatcher
             var info = new Native.CURSORINFO { cbSize = Marshal.SizeOf<Native.CURSORINFO>() };
             if (!Native.GetCursorInfo(ref info)) return false;
             if ((info.flags & Native.CURSOR_SHOWING) == 0) return false;
-            var ibeam = Native.LoadCursor(IntPtr.Zero, (IntPtr)Native.OCR_IBEAM);
-            return ibeam != IntPtr.Zero && info.hCursor == ibeam;
+            if (_ibeamCursor == IntPtr.Zero)
+                _ibeamCursor = Native.LoadCursor(IntPtr.Zero, (IntPtr)Native.OCR_IBEAM);
+            return _ibeamCursor != IntPtr.Zero && info.hCursor == _ibeamCursor;
         }
         catch
         {
@@ -212,9 +243,9 @@ internal static class ImeWatcher
 
     private static string ClassNameOf(IntPtr hwnd)
     {
-        var sb = new StringBuilder(256);
-        Native.GetClassName(hwnd, sb, sb.Capacity);
-        return sb.ToString();
+        ClassBuf.Clear();
+        Native.GetClassName(hwnd, ClassBuf, ClassBuf.Capacity);
+        return ClassBuf.ToString();
     }
 
     /// <summary>
@@ -228,6 +259,7 @@ internal static class ImeWatcher
         bool typingRecently = Environment.TickCount64 - Interlocked.Read(ref _lastKeyTick) < 4000;
         var cursorBox = CursorBox();
         uint selfPid = (uint)Environment.ProcessId;
+        bool textCursor = IsTextCursor();
 
         Native.EnumWindows((hwnd, _) =>
         {
@@ -241,9 +273,7 @@ internal static class ImeWatcher
             Native.GetWindowThreadProcessId(hwnd, out uint pid);
             if (pid == selfPid || pid == 0) return true;
 
-            var sb = new StringBuilder(256);
-            Native.GetClassName(hwnd, sb, sb.Capacity);
-            string cls = sb.ToString();
+            string cls = ClassNameOf(hwnd);
             if (ExcludedClasses.Contains(cls)) return true;
 
             string proc = GetProcessName(pid);
@@ -257,7 +287,7 @@ internal static class ImeWatcher
             bool near = intersects || RectDistance(r, cursorBox) <= 420;
             // 上下文门：仅当 指针在输入框内(IBeam) / 指针正被候选窗盖住 / 1.2 秒内敲过键 时才生效，
             // 鼠标停在非文本区域且没在打字 → 不因"过近"淡化
-            bool allowed = IsTextCursor() || intersects || typingRecently;
+            bool allowed = textCursor || intersects || typingRecently;
 
             if (strict && near && allowed)
             {
@@ -313,17 +343,17 @@ internal static class ImeWatcher
         Native.EnumWindows((hwnd, _) =>
         {
             if (!Native.IsWindowVisible(hwnd)) return true;
-            var cls = ClassNameOf(hwnd);
-            Native.GetWindowRect(hwnd, out var r);
+            if (!Native.GetWindowRect(hwnd, out var r)) return true;
             int w = r.Right - r.Left, h = r.Bottom - r.Top;
             if (w < 8 || w > 700 || h < 8 || h > 240) return true;   // 尺寸门：tooltip 恒为小窗
             int dist = Intersects(r, box) ? 0 : RectDistance(r, box);
             if (dist > 64) return true;                                // 紧贴指针才算
 
+            var cls = ClassNameOf(hwnd);
             Native.GetWindowThreadProcessId(hwnd, out uint pid);
-            var sb = new System.Text.StringBuilder(256);
-            Native.GetWindowTextW(hwnd, sb, sb.Capacity);
-            string title = sb.ToString();
+            TitleBuf.Clear();
+            Native.GetWindowTextW(hwnd, TitleBuf, TitleBuf.Capacity);
+            string title = TitleBuf.ToString();
 
             if (IsTooltipClass(cls, title) || IsTooltipLike(hwnd))
             {
@@ -335,16 +365,18 @@ internal static class ImeWatcher
             if (dist < bestDist)
             {
                 bestDist = dist;
-                nearOther = $"{cls}|{GetProcessName(pid)}|{r.Left},{r.Top} {w}x{h}|\"{sb}\"|d={dist}";
+                nearOther = $"{cls}|{GetProcessName(pid)}|{r.Left},{r.Top} {w}x{h}|\"{title}\"|d={dist}";
             }
             return true;
         }, IntPtr.Zero);
 
         if (found == null && nearOther != null && CursorStill(400))
         {
-            if (Environment.TickCount64 - _lastSmallWinLogTick > 2000)
+            long now = Environment.TickCount64;
+            if (nearOther != _lastSmallWinLog || now - _lastSmallWinLogTick > 15000)
             {
-                _lastSmallWinLogTick = Environment.TickCount64;
+                _lastSmallWinLog = nearOther;
+                _lastSmallWinLogTick = now;
                 Log.Write($"[指针旁小窗]{nearOther}");
             }
         }
@@ -352,6 +384,7 @@ internal static class ImeWatcher
     }
 
     private static long _lastSmallWinLogTick;
+    private static string _lastSmallWinLog = string.Empty;
 
     /// <summary>
     /// tooltip 窗口类名判定——按"语义模式"泛化，而非逐程序白名单：
@@ -359,7 +392,7 @@ internal static class ImeWatcher
     /// - 含 HintWindow：整个 Delphi/VCL 生态（THintWindow/TCustomHintWindow/TVirtualTreeHintWindow…）
     /// - 含 QWindowToolTip：整个 Qt 生态（类名带 Qt 版本号，任何版本通用）
     /// - Win11 托盘提示：同类名窗口多，用取证到的固定标题精确限定
-    /// 未覆盖的走 IsTooltipLike 结构兜底 + UIA 泛用路径。
+    /// 未覆盖的走 IsTooltipLike 结构兜底；页面内 DOM 绘制的 tooltip（Chromium/Electron）无独立窗口，不覆盖。
     /// </summary>
     private static bool IsTooltipClass(string cls, string title)
     {

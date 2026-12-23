@@ -8,7 +8,9 @@ internal sealed class AppConfig
     public bool Enabled { get; set; } = true;
     public int Opacity { get; set; } = 30;
     public bool TextFieldFade { get; set; } = true;
-    /// <summary>悬停提示(Tooltip)出现时淡出（含窗口结构路径与 UIA 泛用路径）。</summary>
+    /// <summary>指针本体也随角色一起淡化（默认关闭，仅淡化角色动图）。</summary>
+    public bool FadePointer { get; set; }
+    /// <summary>悬停提示(Tooltip)出现时淡出（窗口语义类名 + 结构兜底）。</summary>
     public bool TooltipFade { get; set; } = true;
     public bool FadeTransition { get; set; }
     public List<string> LearnedClasses { get; set; } = new();

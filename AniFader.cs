@@ -8,9 +8,10 @@ using System.Text;
 namespace CursorFade;
 
 /// <summary>
-/// 读取当前皮肤的光标文件，生成"仅角色动图淡化"的副本（.ani / .cur 均支持）。
-/// 分离原理：帧间持续变化的像素 = 角色动图，帧间静止的像素 = 指针本体；
+/// 读取当前皮肤的光标文件，生成淡化副本（.ani / .cur 均支持）。
+/// 默认分离原理：帧间持续变化的像素 = 角色动图，帧间静止的像素 = 指针本体；
 /// 淡出时只降低角色像素的 alpha，指针保持实心可读。
+/// 开启"指针本体也一起淡化"（fadeWhole）时不分离，整只光标统一降低 alpha。
 /// 生成的副本放在 LocalAppData 缓存里，按源文件内容哈希命名。
 /// </summary>
 internal static class AniFader
@@ -32,30 +33,31 @@ internal static class AniFader
     private static readonly Dictionary<string, string> MemoryCache = new();
     private static readonly object Gate = new();
 
-    private static string CacheKey(string sourcePath, int alphaPercent) => $"{sourcePath}|{alphaPercent}";
+    private static string CacheKey(string sourcePath, int alphaPercent, bool fadeWhole)
+        => $"{sourcePath}|{alphaPercent}|{(fadeWhole ? "whole" : "role")}";
 
     /// <summary>只查已生成的缓存，绝不触发生成（供主循环高频调用）。</summary>
-    public static string? GetCachedPath(string sourcePath, int alphaPercent)
+    public static string? GetCachedPath(string sourcePath, int alphaPercent, bool fadeWhole = false)
     {
         lock (Gate)
         {
-            return MemoryCache.TryGetValue(CacheKey(sourcePath, alphaPercent), out var p) && File.Exists(p) ? p : null;
+            return MemoryCache.TryGetValue(CacheKey(sourcePath, alphaPercent, fadeWhole), out var p) && File.Exists(p) ? p : null;
         }
     }
 
-    public static string? EnsureFaded(string sourcePath, int alphaPercent)
+    public static string? EnsureFaded(string sourcePath, int alphaPercent, bool fadeWhole = false)
     {
         lock (Gate)
         {
-            return EnsureFadedCore(sourcePath, alphaPercent);
+            return EnsureFadedCore(sourcePath, alphaPercent, fadeWhole);
         }
     }
 
-    private static string? EnsureFadedCore(string sourcePath, int alphaPercent)
+    private static string? EnsureFadedCore(string sourcePath, int alphaPercent, bool fadeWhole)
     {
         try
         {
-            var key = CacheKey(sourcePath, alphaPercent);
+            var key = CacheKey(sourcePath, alphaPercent, fadeWhole);
             if (MemoryCache.TryGetValue(key, out var cached) && File.Exists(cached)) return cached;
 
             if (!File.Exists(sourcePath)) return null;
@@ -66,7 +68,9 @@ internal static class AniFader
 
             Directory.CreateDirectory(CacheDir);
             var name = Path.GetFileNameWithoutExtension(sourcePath);
-            var target = Path.Combine(CacheDir, $"{name}_{hash}_{alphaPercent}{CacheVersion}{ext}");
+            // _whole2：整体淡化仍保留角色/指针分区（0% 时角色全隐、指针保底 10%）
+            var modeSuffix = fadeWhole ? "_whole2" : string.Empty;
+            var target = Path.Combine(CacheDir, $"{name}_{hash}_{alphaPercent}{CacheVersion}{modeSuffix}{ext}");
             if (File.Exists(target) && new FileInfo(target).Length > 0)
             {
                 MemoryCache[key] = target;
@@ -74,7 +78,14 @@ internal static class AniFader
             }
 
             float alpha = Math.Clamp(alphaPercent, 0, 100) / 100f;
-            var result = ext == ".ani" ? FadeAni(bytes, alpha) : FadeCur(bytes, alpha, null);
+            // 角色层始终按所选强度淡化；指针层默认保持实心，开启整体淡化时跟随所选强度，
+            // 但 0% 时保底 10% 避免整只鼠标彻底消失找不到
+            float pointerAlpha = fadeWhole ? Math.Max(alpha, 0.10f) : 1f;
+            float fallbackAlpha = fadeWhole ? pointerAlpha : alpha;
+            bool splitNeeded = Math.Abs(pointerAlpha - alpha) > 0.001f;
+            var result = ext == ".ani"
+                ? FadeAni(bytes, alpha, pointerAlpha, fallbackAlpha, splitNeeded)
+                : FadeCur(bytes, alpha, pointerAlpha, fallbackAlpha, null);
             if (result == null) return null;
 
             var tmp = target + ".tmp";
@@ -90,7 +101,7 @@ internal static class AniFader
         }
     }
 
-    private static byte[]? FadeAni(byte[] src, float alpha)
+    private static byte[]? FadeAni(byte[] src, float alphaRole, float alphaPointer, float fallbackAlpha, bool split)
     {
         if (src.Length < 20) return null;
         if (Encoding.ASCII.GetString(src, 0, 4) != "RIFF" || Encoding.ASCII.GetString(src, 8, 4) != "ACON") return null;
@@ -122,14 +133,18 @@ internal static class AniFader
                     q += 8 + isz + (isz & 1);
                 }
 
-                // 逐尺寸独立构建"角色区域"掩码（各尺寸布局并非严格等比，不能互相套用），
-                // 再逐帧按对应尺寸的掩码淡化
-                var iconFrames = new List<byte[]>();
-                foreach (var (innerId, innerData) in inner)
+                // 角色层与指针层淡化强度不同时才需按尺寸构建掩码分区；
+                // 两层强度相同时直接整帧统一淡化（结果等价且省去掩码计算）
+                AnimationMask?[]? entryMasks = null;
+                if (split)
                 {
-                    if (innerId == "icon") iconFrames.Add(innerData);
+                    var iconFrames = new List<byte[]>();
+                    foreach (var (innerId, innerData) in inner)
+                    {
+                        if (innerId == "icon") iconFrames.Add(innerData);
+                    }
+                    entryMasks = BuildEntryMasks(iconFrames);
                 }
-                var entryMasks = BuildEntryMasks(iconFrames);
 
                 var outInner = new List<byte[]>(inner.Count);
                 foreach (var (iid, idata) in inner)
@@ -137,7 +152,7 @@ internal static class AniFader
                     byte[] dataOut = idata;
                     if (iid == "icon")
                     {
-                        var faded = FadeCur(idata, alpha, entryMasks);
+                        var faded = FadeCur(idata, alphaRole, alphaPointer, fallbackAlpha, entryMasks);
                         if (faded != null) dataOut = faded;
                     }
                     outInner.Add(MakeChunk(iid, dataOut));
@@ -167,7 +182,7 @@ internal static class AniFader
         return ms.ToArray();
     }
 
-    private static byte[]? FadeCur(byte[] cur, float alpha, AnimationMask?[]? entryMasks)
+    private static byte[]? FadeCur(byte[] cur, float alphaRole, float alphaPointer, float fallbackAlpha, AnimationMask?[]? entryMasks)
     {
         if (cur.Length < 6) return null;
         if (BitConverter.ToUInt16(cur, 2) != 2) return null; // 2 = cursor
@@ -189,7 +204,7 @@ internal static class AniFader
             Buffer.BlockCopy(cur, off, img, 0, size);
             heads.Add(head);
             AnimationMask? mask = (entryMasks != null && i < entryMasks.Length) ? entryMasks[i] : null;
-            images.Add(FadeImage(img, alpha, mask));
+            images.Add(FadeImage(img, alphaRole, alphaPointer, fallbackAlpha, mask));
         }
 
         using var ms = new MemoryStream();
@@ -214,11 +229,11 @@ internal static class AniFader
 
     /// <summary>
     /// 淡化单帧图片。
-    /// 角色像素由 GDI+ ColorMatrix 路径生成（该路产出的 PNG 经 Windows 光标加载器验证可加载），
-    /// 指针像素直接取自原图；mask 为 null（单帧 .cur 或无法分离）时整体走 ColorMatrix 淡出。
-    /// 两部分拼装后的图像已实测可被 LoadCursorFromFile 接受。
+    /// 角色像素按角色强度淡化、指针像素按指针强度淡化（默认 100% 即取原图）；
+    /// 两层强度不同时按掩码二值分区拼装，相同时整帧统一淡化。
+    /// mask 为 null（单帧 .cur 或无法分离）时按 fallbackAlpha 整体淡出。
     /// </summary>
-    private static byte[] FadeImage(byte[] data, float alpha, AnimationMask? mask)
+    private static byte[] FadeImage(byte[] data, float alphaRole, float alphaPointer, float fallbackAlpha, AnimationMask? mask)
     {
         try
         {
@@ -231,47 +246,37 @@ internal static class AniFader
             int h = src.Height;
             var rect = new Rectangle(0, 0, w, h);
 
-            // 角色淡化版：GDI+ ColorMatrix 渲染
-            using var faded = new Bitmap(w, h, PixelFormat.Format32bppArgb);
-            using (var g = Graphics.FromImage(faded))
-            {
-                g.Clear(Color.Transparent);
-                g.CompositingMode = CompositingMode.SourceOver;
-                var cm = new ColorMatrix { Matrix33 = alpha };
-                using var ia = new ImageAttributes();
-                ia.SetColorMatrix(cm, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
-                g.DrawImage(src, rect, 0, 0, w, h, GraphicsUnit.Pixel, ia);
-            }
-
             byte[] pixels;
             if (mask == null)
             {
                 // 整体淡出（回退路径）
-                pixels = ExtractBgra(faded, rect, w, h);
+                pixels = FadePixels(src, rect, w, h, fallbackAlpha);
             }
             else
             {
-                // 指针(掩码=0)取原图，角色(掩码≠0)取淡化版；二值分区保证像素值来自两条已验证路径
-                var srcPx = ExtractBgra(src, rect, w, h);
-                var fadedPx = ExtractBgra(faded, rect, w, h);
+                // 指针(掩码=0)按指针强度，角色(掩码≠0)按角色强度；二值分区保证像素值来自两条已验证路径
+                var rolePx = FadePixels(src, rect, w, h, alphaRole);
+                var ptrPx = alphaPointer >= 0.999f
+                    ? ExtractBgra(src, rect, w, h)
+                    : FadePixels(src, rect, w, h, alphaPointer);
                 var scaled = ScaleMaskBox(mask, w, h);
-                pixels = new byte[srcPx.Length];
+                pixels = new byte[rolePx.Length];
                 for (int i = 0; i < scaled.Length; i++)
                 {
                     int b4 = i * 4;
                     if (scaled[i] >= 128)
                     {
-                        pixels[b4] = fadedPx[b4];
-                        pixels[b4 + 1] = fadedPx[b4 + 1];
-                        pixels[b4 + 2] = fadedPx[b4 + 2];
-                        pixels[b4 + 3] = fadedPx[b4 + 3];
+                        pixels[b4] = rolePx[b4];
+                        pixels[b4 + 1] = rolePx[b4 + 1];
+                        pixels[b4 + 2] = rolePx[b4 + 2];
+                        pixels[b4 + 3] = rolePx[b4 + 3];
                     }
                     else
                     {
-                        pixels[b4] = srcPx[b4];
-                        pixels[b4 + 1] = srcPx[b4 + 1];
-                        pixels[b4 + 2] = srcPx[b4 + 2];
-                        pixels[b4 + 3] = srcPx[b4 + 3];
+                        pixels[b4] = ptrPx[b4];
+                        pixels[b4 + 1] = ptrPx[b4 + 1];
+                        pixels[b4 + 2] = ptrPx[b4 + 2];
+                        pixels[b4 + 3] = ptrPx[b4 + 3];
                     }
                 }
             }
@@ -295,6 +300,22 @@ internal static class AniFader
         {
             return data;
         }
+    }
+
+    /// <summary>用 GDI+ ColorMatrix 生成指定 alpha 的整帧像素（BGRA，紧密排列）。</summary>
+    private static byte[] FadePixels(Bitmap src, Rectangle rect, int w, int h, float alpha)
+    {
+        using var faded = new Bitmap(w, h, PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(faded))
+        {
+            g.Clear(Color.Transparent);
+            g.CompositingMode = CompositingMode.SourceOver;
+            var cm = new ColorMatrix { Matrix33 = alpha };
+            using var ia = new ImageAttributes();
+            ia.SetColorMatrix(cm, ColorMatrixFlag.Default, ColorAdjustType.Bitmap);
+            g.DrawImage(src, rect, 0, 0, w, h, GraphicsUnit.Pixel, ia);
+        }
+        return ExtractBgra(faded, rect, w, h);
     }
 
     private static byte[] ExtractBgra(Bitmap bmp, Rectangle rect, int w, int h)

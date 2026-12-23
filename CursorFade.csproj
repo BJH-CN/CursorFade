@@ -4,8 +4,6 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
-    <!-- UIA 泛用 tooltip 探测需要 System.Windows.Automation（UIAutomationClient 属 WPF 桌面引用集） -->
-    <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>CursorFade</AssemblyName>
@@ -14,7 +12,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <!-- 交付目录固定为主桌面：每次发布直接产出可交付程序到桌面 -->
     <PublishDir>C:\Users\hasee\Desktop\CursorFade\</PublishDir>
     <!-- 交付成品：自包含（目标机器无需安装 .NET 运行时即可运行） -->
@@ -22,9 +20,9 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
   </PropertyGroup>
 
-  <!-- UseWPF 后隐式 using 集合不含 System.IO，补回（BinaryWriter/MemoryStream 等） -->
   <ItemGroup>
-    <Using Include="System.IO" />
+    <!-- 更新说明与程序一起随发布输出 -->
+    <None Update="更新说明.txt" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
 </Project>
